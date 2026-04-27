@@ -1,9 +1,49 @@
 __author__ = 'marble_xu'
 
 import random
+import threading
+from queue import Queue
 import pygame as pg
 from .. import tool
 from .. import constants as c
+
+
+class FireShotConfigurator:
+    def __init__(self):
+        self.requests = Queue()
+        self.thread = threading.Thread(
+            target=self.run,
+            name='FireShotConfigurator',
+            daemon=True
+        )
+        self.thread.start()
+
+    def run(self):
+        shot_counters = {}
+
+        while True:
+            plant_id, response_queue = self.requests.get()
+            shot_counters[plant_id] = shot_counters.get(plant_id, 0) + 1
+            shot_number = shot_counters[plant_id]
+            is_fire = shot_number % c.FIRE_BULLET_FREQUENCY == 0
+            damage = c.BULLET_DAMAGE_FIRE if is_fire else c.BULLET_DAMAGE_NORMAL
+
+            if is_fire:
+                print(
+                    f"[HILO DISPAROS] Tercer disparo configurado como fuego "
+                    f"con daño {damage}"
+                )
+
+            response_queue.put((damage, is_fire))
+            self.requests.task_done()
+
+    def configure_shot(self, plant_id):
+        response_queue = Queue(maxsize=1)
+        self.requests.put((plant_id, response_queue))
+        return response_queue.get()
+
+
+fire_shot_configurator = FireShotConfigurator()
 
 class Car(pg.sprite.Sprite):
     def __init__(self, x, y, map_y):
@@ -36,10 +76,11 @@ class Car(pg.sprite.Sprite):
         surface.blit(self.image, self.rect)
 
 class Bullet(pg.sprite.Sprite):
-    def __init__(self, x, start_y, dest_y, name, damage, ice):
+    def __init__(self, x, start_y, dest_y, name, damage, ice, fire=False):
         pg.sprite.Sprite.__init__(self)
 
         self.name = name
+        self.fire = fire
         self.frames = []
         self.frame_index = 0
         self.load_images()
@@ -67,6 +108,12 @@ class Bullet(pg.sprite.Sprite):
         
         for frame in frame_list:
             frames.append(tool.get_image(frame, x, y, width, height))
+
+    def applyFireEffect(self, frames):
+        for i, frame in enumerate(frames):
+            fire_frame = frame.copy()
+            fire_frame.fill((130, 55, 0), special_flags=pg.BLEND_RGB_ADD)
+            frames[i] = fire_frame
     
     def load_images(self):
         self.fly_frames = []
@@ -80,6 +127,10 @@ class Bullet(pg.sprite.Sprite):
         
         self.loadFrames(self.fly_frames, fly_name)
         self.loadFrames(self.explode_frames, explode_name)
+
+        if self.fire:
+            self.applyFireEffect(self.fly_frames)
+            self.applyFireEffect(self.explode_frames)
         
         self.frames = self.fly_frames
 
@@ -127,6 +178,10 @@ class Plant(pg.sprite.Sprite):
         self.animate_timer = 0
         self.animate_interval = 100
         self.hit_timer = 0
+
+    def createPeaBullet(self, x, start_y, dest_y):
+        damage, is_fire = fire_shot_configurator.configure_shot(id(self))
+        return Bullet(x, start_y, dest_y, c.BULLET_PEA, damage, False, is_fire)
 
     def loadFrames(self, frames, name, scale, color=c.BLACK):
         frame_list = tool.GFX[name]
@@ -275,8 +330,9 @@ class PeaShooter(Plant):
         
     def attacking(self):
         if (self.current_time - self.shoot_timer) > 2000:
-            self.bullet_group.add(Bullet(self.rect.right, self.rect.y, self.rect.y,
-                                    c.BULLET_PEA, c.BULLET_DAMAGE_NORMAL, False))
+            self.bullet_group.add(
+                self.createPeaBullet(self.rect.right, self.rect.y, self.rect.y)
+            )
             self.shoot_timer = self.current_time
 
 class RepeaterPea(Plant):
@@ -286,10 +342,12 @@ class RepeaterPea(Plant):
 
     def attacking(self):
         if (self.current_time - self.shoot_timer) > 2000:
-            self.bullet_group.add(Bullet(self.rect.right, self.rect.y, self.rect.y,
-                                    c.BULLET_PEA, c.BULLET_DAMAGE_NORMAL, False))
-            self.bullet_group.add(Bullet(self.rect.right + 40, self.rect.y, self.rect.y,
-                                    c.BULLET_PEA, c.BULLET_DAMAGE_NORMAL, False))
+            self.bullet_group.add(
+                self.createPeaBullet(self.rect.right, self.rect.y, self.rect.y)
+            )
+            self.bullet_group.add(
+                self.createPeaBullet(self.rect.right + 40, self.rect.y, self.rect.y)
+            )
             self.shoot_timer = self.current_time
 
 class ThreePeaShooter(Plant):
@@ -307,8 +365,9 @@ class ThreePeaShooter(Plant):
                 if tmp_y < 0 or tmp_y >= c.GRID_Y_LEN:
                     continue
                 dest_y = self.rect.y + (i - 1) * c.GRID_Y_SIZE + offset_y
-                self.bullet_groups[tmp_y].add(Bullet(self.rect.right, self.rect.y, dest_y,
-                                        c.BULLET_PEA, c.BULLET_DAMAGE_NORMAL, False))
+                self.bullet_groups[tmp_y].add(
+                    self.createPeaBullet(self.rect.right, self.rect.y, dest_y)
+                )
             self.shoot_timer = self.current_time
 
 class SnowPeaShooter(Plant):

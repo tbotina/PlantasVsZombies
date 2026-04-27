@@ -2,6 +2,8 @@ __author__ = 'marble_xu'
 
 import os
 import json
+import threading
+from queue import Empty, Queue
 import pygame as pg
 from .. import tool
 from .. import constants as c
@@ -10,6 +12,15 @@ from ..component import map, plant, zombie, menubar
 class Level(tool.State):
     def __init__(self):
         tool.State.__init__(self)
+        self.wave_thread = None
+        self.wave_stop_event = None
+        self.sun_thread = None
+        self.sun_stop_event = None
+
+    def cleanup(self):
+        self.stopZombieWaveGenerator()
+        self.stopSunGenerator()
+        return tool.State.cleanup(self)
     
     def startup(self, current_time, persist):
         self.game_info = persist
@@ -62,6 +73,137 @@ class Level(tool.State):
             self.zombie_list.append((data['time'], data['name'], data['map_y']))
         self.zombie_start_time = 0
         self.zombie_list.sort(key=takeTime)
+        self.setupZombieWaveSynchronization()
+
+    def setupZombieWaveSynchronization(self):
+        self.wave_orders = Queue()
+        self.wave_order_lock = threading.Lock()
+        self.wave_order_semaphore = threading.Semaphore(0)
+        self.wave_start_barrier = threading.Barrier(2)
+        self.wave_stop_event = threading.Event()
+        self.wave_generator_finished = False
+
+    def startZombieWaveGenerator(self):
+        self.wave_thread = threading.Thread(
+            target=self.generateZombieWaves,
+            name='ZombieWaveGenerator',
+            daemon=True
+        )
+        self.wave_thread.start()
+
+        try:
+            self.wave_start_barrier.wait(timeout=1)
+        except threading.BrokenBarrierError:
+            pass
+
+    def stopZombieWaveGenerator(self):
+        if self.wave_stop_event is not None:
+            self.wave_stop_event.set()
+
+        if self.wave_thread is not None and self.wave_thread.is_alive():
+            self.wave_thread.join(timeout=0.2)
+
+        self.wave_thread = None
+
+    def generateZombieWaves(self):
+        try:
+            self.wave_start_barrier.wait()
+        except threading.BrokenBarrierError:
+            return
+
+        previous_time = 0
+
+        for zombie_time, zombie_name, map_y in self.zombie_list:
+            wait_seconds = max(0, zombie_time - previous_time) / 1000
+
+            if self.wave_stop_event.wait(wait_seconds):
+                return
+
+            with self.wave_order_lock:
+                self.wave_orders.put((zombie_name, map_y))
+                self.wave_order_semaphore.release()
+                print(f"[HILO OLEADAS] Orden creada: {zombie_name} en fila {map_y}")
+
+            previous_time = zombie_time
+
+        with self.wave_order_lock:
+            self.wave_generator_finished = True
+
+    def processZombieWaveOrders(self):
+        while self.wave_order_semaphore.acquire(blocking=False):
+            with self.wave_order_lock:
+                try:
+                    zombie_name, map_y = self.wave_orders.get_nowait()
+                except Empty:
+                    continue
+
+            print(f"[HILO PRINCIPAL] Creando zombi: {zombie_name} en fila {map_y}")
+            self.createZombie(zombie_name, map_y)
+            self.wave_orders.task_done()
+
+    def isZombieWaveGeneratorFinished(self):
+        with self.wave_order_lock:
+            return self.wave_generator_finished and self.wave_orders.empty()
+
+    def setupSunSynchronization(self):
+        self.sun_orders = Queue()
+        self.sun_order_lock = threading.Lock()
+        self.sun_order_semaphore = threading.Semaphore(0)
+        self.sun_start_barrier = threading.Barrier(2)
+        self.sun_stop_event = threading.Event()
+
+    def startSunGenerator(self):
+        if not self.produce_sun:
+            return
+
+        self.sun_thread = threading.Thread(
+            target=self.generateSuns,
+            name='SunGenerator',
+            daemon=True
+        )
+        self.sun_thread.start()
+
+        try:
+            self.sun_start_barrier.wait(timeout=1)
+        except threading.BrokenBarrierError:
+            pass
+
+    def stopSunGenerator(self):
+        if self.sun_stop_event is not None:
+            self.sun_stop_event.set()
+
+        if self.sun_thread is not None and self.sun_thread.is_alive():
+            self.sun_thread.join(timeout=0.2)
+
+        self.sun_thread = None
+
+    def generateSuns(self):
+        try:
+            self.sun_start_barrier.wait()
+        except threading.BrokenBarrierError:
+            return
+
+        interval_seconds = c.PRODUCE_SUN_INTERVAL / 1000
+
+        while not self.sun_stop_event.wait(interval_seconds):
+            with self.sun_order_lock:
+                self.sun_orders.put('create_sun')
+                self.sun_order_semaphore.release()
+                print("[HILO SOLES] Orden creada: generar sol")
+
+    def processSunOrders(self):
+        while self.sun_order_semaphore.acquire(blocking=False):
+            with self.sun_order_lock:
+                try:
+                    self.sun_orders.get_nowait()
+                except Empty:
+                    continue
+
+            map_x, map_y = self.map.getRandomMapIndex()
+            x, y = self.map.getMapGridPos(map_x, map_y)
+            print(f"[HILO PRINCIPAL] Creando sol en celda ({map_x}, {map_y})")
+            self.sun_group.add(plant.Sun(x, 0, x, y))
+            self.sun_orders.task_done()
 
     def setupCars(self):
         self.cars = []
@@ -126,16 +268,14 @@ class Level(tool.State):
         self.removeMouseImage()
         self.setupGroups()
         self.setupZombies()
+        self.setupSunSynchronization()
         self.setupCars()
+        self.startZombieWaveGenerator()
+        self.startSunGenerator()
 
     def play(self, mouse_pos, mouse_click):
-        if self.zombie_start_time == 0:
-            self.zombie_start_time = self.current_time
-        elif len(self.zombie_list) > 0:
-            data = self.zombie_list[0]
-            if  data[0] <= (self.current_time - self.zombie_start_time):
-                self.createZombie(data[1], data[2])
-                self.zombie_list.remove(data)
+        self.processZombieWaveOrders()
+        self.processSunOrders()
 
         for i in range(self.map_y_len):
             self.bullet_groups[i].update(self.game_info)
@@ -164,12 +304,6 @@ class Level(tool.State):
             elif mouse_pos is None:
                 self.setupHintImage()
         
-        if self.produce_sun:
-            if(self.current_time - self.sun_timer) > c.PRODUCE_SUN_INTERVAL:
-                self.sun_timer = self.current_time
-                map_x, map_y = self.map.getRandomMapIndex()
-                x, y = self.map.getMapGridPos(map_x, map_y)
-                self.sun_group.add(plant.Sun(x, 0, x, y))
         if not self.drag_plant and mouse_pos and mouse_click[0]:
             for sun in self.sun_group:
                 if sun.checkCollision(mouse_pos[0], mouse_pos[1]):
@@ -492,7 +626,7 @@ class Level(tool.State):
                     self.killPlant(plant)
 
     def checkVictory(self):
-        if len(self.zombie_list) > 0:
+        if not self.isZombieWaveGeneratorFinished():
             return False
         for i in range(self.map_y_len):
             if len(self.zombie_groups[i]) > 0:
